@@ -6,6 +6,11 @@ import sys
 import torch
 
 
+def detect_backend() -> str:
+    # ROCm builds expose HIP version here; otherwise prefer CUDA path.
+    return "amd" if getattr(torch.version, "hip", None) else "cuda"
+
+
 def parser_args() -> argparse.Namespace:
     print("""
 ==========================================================================
@@ -18,29 +23,63 @@ def parser_args() -> argparse.Namespace:
           """)
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--weights", type=str)
+    parser.add_argument("--weights", "--w", dest="weights", type=str, required=True)
     parser.add_argument("--fp16", action="store_true")
-    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--format",
+        type=str,
+        default="auto",
+        choices=["auto", "engine", "onnx"],
+        help="Export format. auto: engine on CUDA+TensorRT, onnx on ROCm.",
+    )
 
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parser_args()
+    backend = detect_backend()
+    export_format = args.format
+    if export_format == "auto":
+        export_format = "onnx" if backend == "amd" else "engine"
+
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            args.device = "cuda:0"
+        else:
+            args.device = "cpu"
 
     print("==> Check Environment")
 
-    import tensorrt
+    tensorrt = None
+    if export_format == "engine":
+        if backend == "amd":
+            raise RuntimeError(
+                "ROCm/AMD backend does not support TensorRT engine export. "
+                "Use '--format onnx' or keep '--format auto'."
+            )
+        try:
+            import tensorrt as trt  # type: ignore
+
+            tensorrt = trt
+        except Exception as e:
+            raise RuntimeError(
+                "TensorRT is required for '--format engine' but is not available."
+            ) from e
 
     print(
         f"[\033[92mINFO\033[0m] Python: {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     )
     print(f"       Torch: {torch.__version__}")
     print(f"       CUDA: {torch.version.cuda}")
+    print(f"       HIP: {getattr(torch.version, 'hip', None)}")
     print(
         f"       GPU Devices: {[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]}"
     )
-    print(f"       Tensorrt: {tensorrt.__version__}")
+    print(f"       Backend: {backend}")
+    print(f"       Export format: {export_format}")
+    print(f"       Tensorrt: {tensorrt.__version__ if tensorrt else 'N/A'}")
 
     print("\n==> Get Class Names")
 
@@ -55,21 +94,26 @@ if __name__ == "__main__":
 
     f0 = args.weights[:-3]
 
-    if args.fp16:
-        f = f"{f0}_1x3x576x1024_fp16.engine"
+    if export_format == "engine":
+        if args.fp16:
+            f = f"{f0}_1x3x576x1024_fp16.engine"
+        else:
+            f = f"{f0}_1x3x576x1024_fp32.engine"
     else:
-        f = f"{f0}_1x3x576x1024_fp32.engine"
+        # Ultralytics default ONNX export filename is <weights_basename>.onnx
+        f = f"{f0}.onnx"
 
     if not os.path.exists(f):
-        print("\n==> Exporting TRT Engine")
+        print("\n==> Exporting Model")
 
         print("[\033[92mINFO\033[0m] Args Parameters:")
         print(f"       - weights: {args.weights}")
         print(f"       - fp16:    {args.fp16}")
         print(f"       - device:  {args.device}")
+        print(f"       - format:  {export_format}")
 
         pt_model.export(
-            format="engine",
+            format=export_format,
             batch=1,
             imgsz=(576, 1024),
             half=args.fp16,
@@ -77,10 +121,17 @@ if __name__ == "__main__":
             device=torch.device(args.device),
         )
 
-        os.rename(f0 + ".engine", f)
+        if export_format == "engine":
+            os.rename(f0 + ".engine", f)
+
+    if export_format != "engine":
+        print(
+            f"[\033[92mINFO\033[0m] Export completed: {f}. "
+            "Skipping TensorRT/pvp alignment check for non-engine export."
+        )
+        sys.exit(0)
 
     import cv2
-    import numpy as np
 
     img_bgr = cv2.imread("assets/zidane.jpg")
     img_bgr = cv2.resize(img_bgr, (1024, 576))
